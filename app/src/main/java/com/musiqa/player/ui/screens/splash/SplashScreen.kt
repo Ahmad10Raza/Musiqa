@@ -163,7 +163,7 @@ fun SplashScreen(
                             .clip(CircleShape)
                             .background(
                                 Brush.radialGradient(
-                                    listOf(CrimsonPrimary, Color(0xFF6B0E14))
+                                    listOf(CrimsonPrimary, CrimsonPrimary.copy(alpha = 0.78f))
                                 )
                             ),
                         contentAlignment = Alignment.Center
@@ -228,7 +228,7 @@ fun SplashScreen(
                             .clip(CircleShape)
                             .background(
                                 Brush.verticalGradient(
-                                    listOf(CrimsonPrimary, Color(0xFF8B1218))
+                                    listOf(CrimsonPrimary, CrimsonPrimary.copy(alpha = 0.80f))
                                 )
                             )
                     )

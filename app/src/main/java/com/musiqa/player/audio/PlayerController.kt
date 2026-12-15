@@ -201,6 +201,18 @@ object PlayerController {
         playSongList(shuffled, 0)
     }
 
+    fun appendToOnlineQueue(newSongs: List<Song>) {
+        if (newSongs.isEmpty()) return
+        val existingIds = _onlineQueue.value.map { it.path }.toSet()
+        val filtered = newSongs.filter { it.path !in existingIds }
+        if (filtered.isEmpty()) return
+        val updated = _onlineQueue.value + filtered
+        _onlineQueue.value = updated
+        if (_playbackMode.value == PlaybackMode.ONLINE) {
+            _queue.value = updated
+        }
+    }
+
     fun savePlaybackState() {
         val song = _currentSong.value ?: return
         val pos = exoPlayer?.currentPosition ?: _currentPosition.value

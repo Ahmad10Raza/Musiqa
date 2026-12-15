@@ -21,9 +21,9 @@ import java.util.concurrent.TimeUnit
 object YouTubeMusicEngine {
     private const val TAG = "YouTubeMusicEngine"
     private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private var isNewPipeInitialized = false
@@ -295,12 +295,12 @@ object YouTubeMusicEngine {
             .replace(Regex("(?i)\\bnfak\\b"), "Nusrat Fateh Ali Khan")
     }
 
-    suspend fun search(query: String): List<OnlineTrack> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
-        val normalized = normalizeQuery(query)
-
-        // 1. Live YouTube Music search with Indian/global context
-        val liveResults = try {
+    private fun executeRawSearch(
+        normalizedQuery: String,
+        params: String? = null,
+        allowPodcasts: Boolean = false
+    ): List<OnlineTrack> {
+        return try {
             val url = "https://music.youtube.com/youtubei/v1/search"
             val bodyJson = JSONObject().apply {
                 put("context", JSONObject().apply {
@@ -311,7 +311,10 @@ object YouTubeMusicEngine {
                         put("gl", "IN")
                     })
                 })
-                put("query", normalized)
+                put("query", normalizedQuery)
+                if (params != null) {
+                    put("params", params)
+                }
             }
 
             val request = Request.Builder()
@@ -324,13 +327,30 @@ object YouTubeMusicEngine {
 
             val response = client.newCall(request).execute()
             val responseString = response.body?.string() ?: ""
-            parseSearchResults(responseString)
+            parseSearchResults(responseString, allowPodcasts = allowPodcasts)
         } catch (e: Exception) {
-            Log.e(TAG, "Search failed for $query: ${e.message}", e)
+            Log.e(TAG, "Search failed for $normalizedQuery (params=$params): ${e.message}", e)
             emptyList()
         }
+    }
 
-        // Rank and sort search results to prioritize official full recordings
+    suspend fun search(query: String, allowPodcasts: Boolean = false): List<OnlineTrack> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext emptyList()
+        val normalized = normalizeQuery(query)
+
+        // Run Summary + Songs + Videos in parallel with valid raw Base64 params (not URL-encoded %3D)
+        val liveResults = if (allowPodcasts) {
+            executeRawSearch(normalized, params = null, allowPodcasts = true)
+        } else {
+            coroutineScope {
+                val summaryJob = async { executeRawSearch(normalized, params = null, allowPodcasts = false) }
+                val songsJob = async { executeRawSearch(normalized, params = "EgWKAQIIAWoKEAMQBBAJEAoQBQ==", allowPodcasts = false) }
+                val videosJob = async { executeRawSearch(normalized, params = "EgWKAQIQAWoKEAMQBBAJEAoQBQ==", allowPodcasts = false) }
+                (summaryJob.await() + songsJob.await() + videosJob.await()).distinctBy { it.id }
+            }
+        }
+
+        // Rank, prioritize official/full-length originals, and collapse duplicates
         val ranked = rankAndSortSearchResults(liveResults, query)
         if (ranked.isNotEmpty()) {
             ranked
@@ -505,12 +525,14 @@ object YouTubeMusicEngine {
     }
 
     private var categoryRotationTick = 0
+    private var exploreRotationTick = 0
 
     suspend fun fetchCategoryTracks(
         category: String,
         languages: Set<String> = setOf("English", "Hindi"),
         playEvents: List<PlayEventRecord> = emptyList(),
-        artistScores: Map<String, ArtistAffinity> = emptyMap()
+        artistScores: Map<String, ArtistAffinity> = emptyMap(),
+        shownCategoryIds: Set<String> = emptySet()
     ): List<OnlineTrack> = withContext(Dispatchers.IO) {
         val queryPool = when (category.lowercase().trim()) {
             "trending" -> listOf(
@@ -541,7 +563,7 @@ object YouTubeMusicEngine {
                 "nusrat fateh ali khan qawwali classics",
                 "coke studio sufi songs",
                 "rahat fateh ali khan sufi hits",
-                "best sufi ghazal qawwali"
+                "sabri brothers abida parveen sufi qawwali"
             )
             "romance" -> listOf(
                 "romantic hindi love songs",
@@ -586,10 +608,10 @@ object YouTubeMusicEngine {
                 "meditation sleep ambient"
             )
             else -> listOf("$category top songs", "$category hits", "best $category music")
-        }
+        }.toMutableList()
 
-        // Rotate queries by 10-minute time interval + per-request tick so sequence & songs stay fresh
-        val timeBucket = (System.currentTimeMillis() / (10 * 60 * 1000L)).toInt()
+        // Rotate queries by 5-minute time interval + per-request tick across diverse artists
+        val timeBucket = (System.currentTimeMillis() / (5 * 60 * 1000L)).toInt()
         val tick = synchronized(this) { categoryRotationTick++ }
         val idx1 = (timeBucket + tick) % queryPool.size
         val idx2 = (idx1 + 1) % queryPool.size
@@ -601,33 +623,79 @@ object YouTubeMusicEngine {
         }
 
         val skippedIds = playEvents.filter { it.skipped }.map { it.trackId }.toSet()
+        val playedIds = playEvents.map { it.trackId }.toSet()
         val recentIds = playEvents.take(25).map { it.trackId }.toSet()
+        val ignoredStaleIds = shownCategoryIds - playedIds
 
         val combined = (batch1 + batch2)
             .distinctBy { it.id }
             .filterNot { it.id in skippedIds }
 
-        // Keep fresh unplayed tracks near the top, shuffle within tiers for variety across intervals
-        val fresh = combined.filterNot { it.id in recentIds }.shuffled()
-        val older = combined.filter { it.id in recentIds }.shuffled()
+        val fresh = combined
+            .filterNot { it.id in recentIds || it.id in ignoredStaleIds }
+            .shuffled()
+        val rotated = combined
+            .filter { it.id in recentIds || it.id in ignoredStaleIds }
+            .shuffled()
 
-        (fresh + older).take(20)
+        // Enforce strict artist diversity (max 2 songs per artist, round-robin across artists)
+        val orderedPool = fresh + rotated
+        val groupedByArtist = orderedPool.groupBy { RecommendationEngine.normalizeArtistKey(it.artist) }
+        val artistQueues = groupedByArtist.values.map { it.take(2).toMutableList() }.shuffled().toMutableList()
+        val diverseResult = mutableListOf<OnlineTrack>()
+        while (diverseResult.size < 20 && artistQueues.isNotEmpty()) {
+            val iter = artistQueues.iterator()
+            while (iter.hasNext() && diverseResult.size < 20) {
+                val q = iter.next()
+                if (q.isNotEmpty()) {
+                    diverseResult.add(q.removeAt(0))
+                }
+                if (q.isEmpty()) iter.remove()
+            }
+        }
+        diverseResult
     }
 
-    suspend fun fetchExploreCollection(id: String): OnlineCollection? = withContext(Dispatchers.IO) {
+    suspend fun fetchExploreCollection(
+        id: String,
+        languages: Set<String> = setOf("English", "Hindi"),
+        artists: Set<String> = emptySet()
+    ): OnlineCollection? = withContext(Dispatchers.IO) {
+        val timeBucket = (System.currentTimeMillis() / (5 * 60 * 1000L)).toInt()
+        val tick = synchronized(this) { exploreRotationTick++ }
+        val hasIndian = languages.isEmpty() || languages.any {
+            it.contains("Hindi", true) || it.contains("Punjabi", true) || it.contains("Urdu", true) || it.contains("India", true)
+        }
+        val artistHint = artists.shuffled().firstOrNull()
+
         when (id) {
             "explore-releases" -> {
-                val (indiaNew, globalNew) = coroutineScope {
-                    val j1 = async { search("new hindi punjabi music releases 2026").take(10) }
-                    val j2 = async { search("new english pop music releases 2026").take(10) }
-                    j1.await() to j2.await()
+                val indiaPool = listOf(
+                    "new hindi punjabi music releases 2026",
+                    "latest bollywood singles this month",
+                    "new indian indie sufi releases",
+                    "fresh hindi album drops"
+                )
+                val globalPool = listOf(
+                    "new english pop music releases 2026",
+                    "latest global singles this week",
+                    "new rock hip hop releases",
+                    "fresh international album drops"
+                )
+                val q1 = if (hasIndian) indiaPool[(timeBucket + tick) % indiaPool.size] else globalPool[(timeBucket + tick) % globalPool.size]
+                val q2 = globalPool[(timeBucket + tick + 1) % globalPool.size]
+                val (batch1, batch2, artistBatch) = coroutineScope {
+                    val j1 = async { search(q1).take(10) }
+                    val j2 = async { search(q2).take(10) }
+                    val j3 = async { if (artistHint != null) search("$artistHint new song").take(4) else emptyList() }
+                    Triple(j1.await(), j2.await(), j3.await())
                 }
-                val tracks = (indiaNew + globalNew).distinctBy { it.id }.shuffled()
+                val tracks = (artistBatch + batch1 + batch2).distinctBy { it.id }.shuffled()
                 OnlineCollection(
                     id = id,
                     title = "New Releases",
-                    subtitle = "Fresh drops across India & Global",
-                    description = "Latest singles, film soundtracks, and new album releases.",
+                    subtitle = "Live drops across your regions & tastes",
+                    description = "Fresh singles, soundtracks, and album releases updated dynamically.",
                     type = OnlineCollectionType.PLAYLIST,
                     artworkSeed = 10,
                     artworkUrl = tracks.firstOrNull()?.artworkUrl,
@@ -635,12 +703,20 @@ object YouTubeMusicEngine {
                 )
             }
             "explore-podcasts" -> {
+                val podcastPool = listOf(
+                    "music podcast artist interview",
+                    "coke studio behind the scenes music talk",
+                    "indian music podcast bollywood stories",
+                    "musician documentary interview audio"
+                )
+                val q1 = podcastPool[(timeBucket + tick) % podcastPool.size]
+                val q2 = podcastPool[(timeBucket + tick + 1) % podcastPool.size]
                 val (p1, p2) = coroutineScope {
-                    val j1 = async { search("music podcast artist interview").take(8) }
-                    val j2 = async { search("coke studio behind the scenes music talk").take(8) }
+                    val j1 = async { search(q1, allowPodcasts = true).take(10) }
+                    val j2 = async { search(q2, allowPodcasts = true).take(10) }
                     j1.await() to j2.await()
                 }
-                val tracks = (p1 + p2).distinctBy { it.id }
+                val tracks = (p1 + p2).distinctBy { it.id }.shuffled()
                 OnlineCollection(
                     id = id,
                     title = "Podcasts & Music Talks",
@@ -717,7 +793,59 @@ object YouTubeMusicEngine {
             Log.w(TAG, "NewPipeExtractor failed for $videoId: ${e.message}", e)
         }
 
-        // Tier 2: Piped API Fallback
+        // Tier 2: Direct InnerTube IOS / ANDROID_MUSIC player API (fast, reliable fallback if NewPipe fails)
+        try {
+            val playerBody = JSONObject().apply {
+                put("context", JSONObject().apply {
+                    put("client", JSONObject().apply {
+                        put("clientName", "IOS")
+                        put("clientVersion", "19.29.1")
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "iPhone16,2")
+                        put("hl", "en")
+                        put("gl", "US")
+                    })
+                })
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+            }
+            val playerReq = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/player")
+                .addHeader("Content-Type", "application/json")
+                .addHeader("User-Agent", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)")
+                .post(playerBody.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val pRes = client.newCall(playerReq).execute()
+            if (pRes.isSuccessful) {
+                val pJson = JSONObject(pRes.body?.string() ?: "{}")
+                val adaptive = pJson.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+                if (adaptive != null) {
+                    var bestUrl: String? = null
+                    var bestBitrate = -1
+                    for (i in 0 until adaptive.length()) {
+                        val fmt = adaptive.optJSONObject(i) ?: continue
+                        val mime = fmt.optString("mimeType", "")
+                        if (!mime.startsWith("audio/")) continue
+                        val u = fmt.optString("url", "")
+                        val br = fmt.optInt("bitrate", 0)
+                        if (u.isNotBlank() && br > bestBitrate) {
+                            bestBitrate = br
+                            bestUrl = u
+                        }
+                    }
+                    if (!bestUrl.isNullOrBlank()) {
+                        Log.d(TAG, "InnerTube IOS resolved stream ($bestBitrate bps) for $videoId")
+                        synchronized(streamCache) { streamCache[videoId] = CachedStream(bestUrl) }
+                        return@withContext bestUrl
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "InnerTube IOS fallback failed for $videoId: ${e.message}")
+        }
+
+        // Tier 3: Piped API Fallback
         val pipedInstances = listOf(
             "https://api.piped.private.coffee",
             "https://pipedapi.kavin.rocks",
@@ -1360,7 +1488,7 @@ object YouTubeMusicEngine {
             .ifBlank { "YouTube Music" }
     }
 
-    private fun parseSearchResults(jsonString: String): List<OnlineTrack> {
+    private fun parseSearchResults(jsonString: String, allowPodcasts: Boolean = false): List<OnlineTrack> {
         val tracks = mutableListOf<OnlineTrack>()
         try {
             val root = JSONObject(jsonString)
@@ -1515,10 +1643,10 @@ object YouTubeMusicEngine {
                         }
                     }
 
-                    // Skip invalid or non-musical entries (podcasts, lectures, episodes)
+                    // Skip invalid or non-musical entries (podcasts, lectures, episodes) unless fetching Podcasts
                     if (videoId.isBlank() || title.isBlank()) continue
-                    if (subtitle.contains("Episode", ignoreCase = true) ||
-                        subtitle.contains("Podcast", ignoreCase = true) ||
+                    if ((!allowPodcasts && (subtitle.contains("Episode", ignoreCase = true) ||
+                            subtitle.contains("Podcast", ignoreCase = true))) ||
                         title.contains("Namaz e Janaza", ignoreCase = true) ||
                         title.contains("Motivation", ignoreCase = true)
                     ) {
@@ -1568,6 +1696,27 @@ object YouTubeMusicEngine {
         return tracks
     }
 
+    private fun phoneticSkeleton(text: String): String {
+        return text.lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace("z", "j")
+            .replace("v", "w")
+            .replace("oo", "u")
+            .replace("ee", "i")
+            .replace("aa", "a")
+            .replace("ey", "e")
+            .replace("ay", "e")
+            .replace("ai", "e")
+            .replace("ph", "f")
+            .replace("kh", "k")
+            .replace("gh", "g")
+            .replace("th", "t")
+            .replace("dh", "d")
+            .replace("h", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
     private fun rankAndSortSearchResults(tracks: List<OnlineTrack>, query: String): List<OnlineTrack> {
         val lowerQuery = query.lowercase().trim()
         val queryTokens = lowerQuery
@@ -1605,10 +1754,16 @@ object YouTubeMusicEngine {
             val lowerTitle = track.title.lowercase()
             val lowerArtist = track.artist.lowercase()
 
-            // 1. Text token matching
+            // 1. Text + Phonetic Hinglish token matching
+            val phoneticTitle = phoneticSkeleton(lowerTitle)
+            val phoneticArtist = phoneticSkeleton(lowerArtist)
             for (token in queryTokens) {
+                val pTok = phoneticSkeleton(token)
                 if (lowerTitle.contains(token)) score += 15
+                else if (pTok.length >= 2 && phoneticTitle.contains(pTok)) score += 12
+
                 if (lowerArtist.contains(token)) score += 20
+                else if (pTok.length >= 2 && phoneticArtist.contains(pTok)) score += 16
             }
 
             // 2. Official artist channel / verified label bonus
@@ -1651,11 +1806,18 @@ object YouTubeMusicEngine {
             track to score
         }
 
+        // Collapse duplicate re-uploads while keeping distinct full-length originals vs short clips
         return scored
             .filter { (_, score) -> score > -30 }
             .sortedByDescending { it.second }
             .map { it.first }
             .distinctBy { it.id }
+            .distinctBy { track ->
+                val sig = RecommendationEngine.normalizeTrackSignature(track.title)
+                val artistKey = RecommendationEngine.normalizeArtistKey(track.artist)
+                val durBucket = (parseDurationToMs(track.durationLabel) / 1000L) / 180L
+                if (sig.isBlank()) track.id else "$sig#$artistKey#$durBucket"
+            }
     }
 
     private fun parseWatchNextRadio(jsonString: String): List<OnlineTrack> {
@@ -1822,25 +1984,36 @@ object YouTubeMusicEngine {
         languages: Set<String> = setOf("English", "Hindi"),
         preferredArtists: Set<String> = emptySet(),
         playEvents: List<PlayEventRecord> = emptyList(),
-        artistScores: Map<String, ArtistAffinity> = emptyMap()
+        artistScores: Map<String, ArtistAffinity> = emptyMap(),
+        excludeIds: Set<String> = emptySet()
     ): List<OnlineTrack> = withContext(Dispatchers.IO) {
-        val (liveQueue, contrastTracks) = coroutineScope {
+        val sisterQueries = RecommendationEngine.getSisterArtistQueries(seedTrack).take(2)
+        val (liveQueue, sisterTracks, contrastTracks) = coroutineScope {
             val radioJob = async { fetchWatchNextRaw(seedTrack.id) }
+            val sisterJob = async {
+                sisterQueries.map { q -> async { search(q).take(10) } }
+                    .awaitAll()
+                    .flatten()
+            }
             val contrastJob = async {
                 val contrastQuery = RecommendationEngine.pickContrastQuery(languages)
-                search(contrastQuery).take(8)
+                search(contrastQuery).take(6)
             }
-            radioJob.await() to contrastJob.await()
+            Triple(radioJob.await(), sisterJob.await(), contrastJob.await())
         }
 
-        val validPrimary = liveQueue.filter { parseDurationToMs(it.durationLabel) >= 60_000L }
+        val combinedPrimary = (sisterTracks + liveQueue)
+            .distinctBy { it.id }
+            .filter { parseDurationToMs(it.durationLabel) >= 60_000L }
+
         val ranked = RecommendationEngine.rankAndDiversifyQueue(
             seedTrack = seedTrack,
-            primaryCandidates = validPrimary,
+            primaryCandidates = combinedPrimary,
             contrastCandidates = contrastTracks,
             artistScores = artistScores,
             preferredArtists = preferredArtists,
-            recentEvents = playEvents
+            recentEvents = playEvents,
+            excludeIds = excludeIds
         )
         if (ranked.size >= 5) ranked else composeVariedRadioQueue(seedTrack, liveQueue)
     }

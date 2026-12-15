@@ -1,7 +1,11 @@
-# Musiqa 🎵
+<p align="center">
+  <img src="screenshots/app_icon.png" width="140" alt="Musiqa App Icon" />
+</p>
+
+<h1 align="center">Musiqa 🎵</h1>
 
 <p align="center">
-  <img src="screenshots/00_splash_screen.png" width="300" alt="Musiqa App" />
+  <img src="screenshots/00_splash_screen.png" width="280" alt="Musiqa App" />
 </p>
 
 <p align="center">
@@ -71,7 +75,7 @@ Whether playing high-fidelity offline FLAC/MP3 files from device storage or stre
 ### Option 1: Direct APK Download (Recommended)
 Download the latest signed release APK directly from GitHub Releases:
 
-👉 **[Download Musiqa v1.1.0 APK](https://github.com/Ahmad10Raza/Musiqa/releases/download/v1.1.0/Musiqa-v1.1.0.apk)** • [View Changelog](CHANGELOG.md)
+👉 **[Download Musiqa v1.2.0 APK](https://github.com/Ahmad10Raza/Musiqa/releases/download/v1.2.0/Musiqa-v1.2.0.apk)** • [View Changelog](CHANGELOG.md)
 
 1. Transfer or download the APK to your Android device (Android 8.0+ / API 26+).
 2. Tap the downloaded APK to install (enable *"Install unknown apps"* if prompted).

@@ -2,11 +2,13 @@ package com.musiqa.player
 
 import com.musiqa.player.data.repository.ArtistAffinity
 import com.musiqa.player.data.repository.PlayEventRecord
+import com.musiqa.player.lyrics.MultiLevelLyricsFetcher
 import com.musiqa.player.online.OnlineTrack
 import com.musiqa.player.online.RecommendationEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.random.Random
@@ -110,5 +112,55 @@ class RecommendationEngineTest {
         assertNotEquals(globalQueries, indiaQueries)
         assertTrue(globalQueries.any { it.contains("Coldplay") || it.contains("Linkin Park") })
         assertTrue(indiaQueries.any { it.contains("Arijit Singh") || it.contains("Diljit Dosanjh") })
+    }
+
+    @Test
+    fun `detectGenreCluster identifies NFAK as Sufi and Qawwali and generates sister artist queries`() {
+        val cluster = RecommendationEngine.detectGenreCluster(
+            title = "Tumhe Dillagi Bhool Jani Padegi",
+            artist = "Nusrat Fateh Ali Khan",
+            album = "OSA"
+        )
+        assertNotNull(cluster)
+        assertEquals("Sufi & Qawwali", cluster?.displayLabel)
+
+        val queries = RecommendationEngine.getSisterArtistQueries(
+            track("nfak1", "Tumhe Dillagi", "Nusrat Fateh Ali Khan")
+        )
+        assertTrue(queries.any { it.contains("Nusrat Fateh Ali Khan") && it.contains("original") })
+        assertTrue(queries.size >= 2)
+    }
+
+    @Test
+    fun `rankAndDiversifyQueue respects excludeIds and collapses duplicate title signatures`() {
+        val seed = track("seed", "Mast Qalandar", "Nusrat Fateh Ali Khan")
+        val candidates = listOf(
+            track("dup1", "Tumhe Dillagi (Official Video)", "Nusrat Fateh Ali Khan"),
+            track("dup2", "Tumhe Dillagi [Full Audio]", "Nusrat Fateh Ali Khan"),
+            track("excl", "Excluded Track", "Rahat Fateh Ali Khan"),
+            track("keep", "Afreen Afreen", "Rahat Fateh Ali Khan")
+        )
+        val queue = RecommendationEngine.rankAndDiversifyQueue(
+            seedTrack = seed,
+            primaryCandidates = candidates,
+            contrastCandidates = emptyList(),
+            artistScores = emptyMap(),
+            preferredArtists = emptySet(),
+            recentEvents = emptyList(),
+            excludeIds = setOf("excl"),
+            random = Random(3)
+        )
+        assertFalse("Excluded ID must not appear", queue.any { it.id == "excl" })
+        assertTrue("Afreen Afreen should be included", queue.any { it.id == "keep" })
+        val tumheCount = queue.count { it.title.contains("Tumhe Dillagi") }
+        assertEquals("Duplicate signature uploads should collapse to 1", 1, tumheCount)
+    }
+
+    @Test
+    fun `lyrics title variant generator strips noise and splits separators`() {
+        val variants = MultiLevelLyricsFetcher.generateTitleVariants(
+            "Tumhe Dillagi Bhool Jani Padegi | Ustad Nusrat Fateh Ali Khan | Official Video"
+        )
+        assertTrue(variants.any { it.equals("Tumhe Dillagi Bhool Jani Padegi", ignoreCase = true) })
     }
 }

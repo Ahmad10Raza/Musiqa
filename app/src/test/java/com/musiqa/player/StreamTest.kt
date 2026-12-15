@@ -26,4 +26,19 @@ class StreamTest {
             e.printStackTrace()
         }
     }
+
+    @Test
+    fun testSearchOriginalAndResolve() {
+        kotlinx.coroutines.runBlocking {
+            val results = com.musiqa.player.online.YouTubeMusicEngine.search("ek din wo jarur ayegey")
+            println("Search results count: ${results.size}")
+            results.take(5).forEachIndexed { idx, t ->
+                println("[$idx] ${t.title} | ${t.artist} | ${t.durationLabel} | id=${t.id}")
+            }
+            org.junit.Assert.assertTrue("Expected non-empty search results", results.isNotEmpty())
+            val firstUrl = com.musiqa.player.online.YouTubeMusicEngine.resolveStreamUrl(results.first().id)
+            println("Resolved first stream url: ${firstUrl?.take(80)}")
+            org.junit.Assert.assertNotNull("Expected resolved stream URL", firstUrl)
+        }
+    }
 }

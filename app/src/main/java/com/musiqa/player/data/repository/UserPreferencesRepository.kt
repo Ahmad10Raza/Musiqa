@@ -435,6 +435,20 @@ class UserPreferencesRepository(context: Context) {
     fun setLastBottomTab(tab: String) {
         prefs.edit().putString("last_bottom_tab", tab).apply()
     }
+
+    // Per-Category Shown Tracks (for rotating out ignored/unplayed tracks)
+    fun getShownCategoryTrackIds(category: String): Set<String> {
+        val key = "shown_cat_" + category.lowercase().replace(Regex("[^a-z0-9]"), "_")
+        val raw = prefs.getString(key, "") ?: ""
+        if (raw.isBlank()) return emptySet()
+        return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun recordShownCategoryTrackIds(category: String, ids: List<String>) {
+        val key = "shown_cat_" + category.lowercase().replace(Regex("[^a-z0-9]"), "_")
+        val combined = (ids + getShownCategoryTrackIds(category)).distinct().take(40)
+        prefs.edit().putString(key, combined.joinToString(",")).apply()
+    }
 }
 
 data class ListeningRecord(

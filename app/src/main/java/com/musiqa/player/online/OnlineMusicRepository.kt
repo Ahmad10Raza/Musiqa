@@ -22,16 +22,22 @@ interface OnlineMusicRepository {
         category: String,
         languages: Set<String> = setOf("English", "Hindi"),
         playEvents: List<com.musiqa.player.data.repository.PlayEventRecord> = emptyList(),
-        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity> = emptyMap()
+        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity> = emptyMap(),
+        shownCategoryIds: Set<String> = emptySet()
     ): List<OnlineTrack>
-    suspend fun collection(id: String): OnlineCollection?
+    suspend fun collection(
+        id: String,
+        languages: Set<String> = setOf("English", "Hindi"),
+        artists: Set<String> = emptySet()
+    ): OnlineCollection?
     suspend fun resolveStreamUrl(trackId: String): String?
     suspend fun getRadioQueue(
         seedTrack: OnlineTrack,
         languages: Set<String> = setOf("English", "Hindi"),
         preferredArtists: Set<String> = emptySet(),
         playEvents: List<com.musiqa.player.data.repository.PlayEventRecord> = emptyList(),
-        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity> = emptyMap()
+        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity> = emptyMap(),
+        excludeIds: Set<String> = emptySet()
     ): List<OnlineTrack>
     suspend fun getSearchSuggestions(query: String): List<SearchSuggestionItem>
     suspend fun getHeroRadio(
@@ -128,19 +134,24 @@ class YouTubeMusicRepositoryImpl : OnlineMusicRepository {
         category: String,
         languages: Set<String>,
         playEvents: List<com.musiqa.player.data.repository.PlayEventRecord>,
-        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>
+        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>,
+        shownCategoryIds: Set<String>
     ): List<OnlineTrack> {
-        val results = YouTubeMusicEngine.fetchCategoryTracks(category, languages, playEvents, artistScores)
-        return if (results.isNotEmpty()) results else demoFallback.categoryTracks(category, languages, playEvents, artistScores)
+        val results = YouTubeMusicEngine.fetchCategoryTracks(category, languages, playEvents, artistScores, shownCategoryIds)
+        return if (results.isNotEmpty()) results else demoFallback.categoryTracks(category, languages, playEvents, artistScores, shownCategoryIds)
     }
 
-    override suspend fun collection(id: String): OnlineCollection? {
+    override suspend fun collection(
+        id: String,
+        languages: Set<String>,
+        artists: Set<String>
+    ): OnlineCollection? {
         if (id == "explore-releases" || id == "explore-podcasts" || id == "explore-charts") {
-            val dynamicCol = YouTubeMusicEngine.fetchExploreCollection(id)
+            val dynamicCol = YouTubeMusicEngine.fetchExploreCollection(id, languages, artists)
             if (dynamicCol != null && dynamicCol.tracks.isNotEmpty()) return dynamicCol
         }
         val allCollections = cachedShelves.flatMap { it.collections }
-        return allCollections.find { it.id == id && it.tracks.isNotEmpty() } ?: demoFallback.collection(id)
+        return allCollections.find { it.id == id && it.tracks.isNotEmpty() } ?: demoFallback.collection(id, languages, artists)
     }
 
     override suspend fun resolveStreamUrl(trackId: String): String? {
@@ -152,9 +163,10 @@ class YouTubeMusicRepositoryImpl : OnlineMusicRepository {
         languages: Set<String>,
         preferredArtists: Set<String>,
         playEvents: List<com.musiqa.player.data.repository.PlayEventRecord>,
-        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>
+        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>,
+        excludeIds: Set<String>
     ): List<OnlineTrack> {
-        return YouTubeMusicEngine.generateRadioQueue(seedTrack, languages, preferredArtists, playEvents, artistScores)
+        return YouTubeMusicEngine.generateRadioQueue(seedTrack, languages, preferredArtists, playEvents, artistScores, excludeIds)
     }
 
     override suspend fun getSearchSuggestions(query: String): List<SearchSuggestionItem> {
@@ -227,13 +239,18 @@ class DemoOnlineMusicRepository : OnlineMusicRepository {
         category: String,
         languages: Set<String>,
         playEvents: List<com.musiqa.player.data.repository.PlayEventRecord>,
-        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>
+        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>,
+        shownCategoryIds: Set<String>
     ): List<OnlineTrack> {
         val all = collections.flatMap { it.tracks }
         return search(category).ifEmpty { all }
     }
 
-    override suspend fun collection(id: String): OnlineCollection? = collections.find { it.id == id }
+    override suspend fun collection(
+        id: String,
+        languages: Set<String>,
+        artists: Set<String>
+    ): OnlineCollection? = collections.find { it.id == id }
 
     override suspend fun resolveStreamUrl(trackId: String): String? = null
 
@@ -242,7 +259,8 @@ class DemoOnlineMusicRepository : OnlineMusicRepository {
         languages: Set<String>,
         preferredArtists: Set<String>,
         playEvents: List<com.musiqa.player.data.repository.PlayEventRecord>,
-        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>
+        artistScores: Map<String, com.musiqa.player.data.repository.ArtistAffinity>,
+        excludeIds: Set<String>
     ): List<OnlineTrack> {
         return collections.flatMap { it.tracks }.distinctBy { it.id }.take(20)
     }

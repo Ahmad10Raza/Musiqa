@@ -11,6 +11,7 @@ import com.musiqa.player.data.model.Song
 import com.musiqa.player.data.repository.UserPreferencesRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -98,8 +99,10 @@ class OnlineMusicViewModel @JvmOverloads constructor(
 
     private var playJob: Job? = null
     private var prefetchJob: Job? = null
+    private var replenishJob: Job? = null
     private var searchJob: Job? = null
     private var currentPlaySource: String = "home"
+    private var playsSinceHomeRefresh = 0
 
     init {
         setupOnlinePlayerCallbacks()
@@ -134,11 +137,13 @@ class OnlineMusicViewModel @JvmOverloads constructor(
         }
     }
 
-    fun loadHome(isRefresh: Boolean = false) = viewModelScope.launch {
-        if (isRefresh) {
-            _state.value = _state.value.copy(isRefreshing = true, message = null)
-        } else {
-            _state.value = _state.value.copy(isLoading = true, message = null)
+    fun loadHome(isRefresh: Boolean = false, silent: Boolean = false) = viewModelScope.launch {
+        if (!silent) {
+            if (isRefresh) {
+                _state.value = _state.value.copy(isRefreshing = true, message = null)
+            } else {
+                _state.value = _state.value.copy(isLoading = true, message = null)
+            }
         }
         val s = _state.value
         val speedDialIds = userPrefs.getSpeedDialTrackIds().toList()
@@ -146,7 +151,7 @@ class OnlineMusicViewModel @JvmOverloads constructor(
         val playEvents = userPrefs.getPlayEvents()
         val artistScores = userPrefs.getArtistScores()
         runCatching {
-            val shelves = repository.home(
+            repository.home(
                 languages = s.preferredLanguages,
                 artists = s.preferredArtists,
                 genres = s.preferredGenres,
@@ -155,26 +160,20 @@ class OnlineMusicViewModel @JvmOverloads constructor(
                 playEvents = playEvents,
                 artistScores = artistScores
             )
-            val heroRadio = repository.getHeroRadio(
-                recentRecords = recentRecords,
-                preferredArtists = s.preferredArtists,
-                candidateShelves = shelves
-            )
-            shelves to heroRadio
         }
-            .onSuccess { (shelves, heroRadio) ->
+            .onSuccess { shelves ->
                 _state.value = _state.value.copy(
                     isLoading = false,
                     isRefreshing = false,
                     shelves = shelves,
-                    heroRadio = heroRadio
+                    heroRadio = null
                 )
             }
             .onFailure {
                 _state.value = _state.value.copy(
                     isLoading = false,
                     isRefreshing = false,
-                    message = "Could not load online feed. Check connection."
+                    message = if (silent) _state.value.message else "Could not load online feed. Check connection."
                 )
             }
     }
@@ -191,8 +190,10 @@ class OnlineMusicViewModel @JvmOverloads constructor(
                     category = category,
                     languages = _state.value.preferredLanguages,
                     playEvents = userPrefs.getPlayEvents(),
-                    artistScores = userPrefs.getArtistScores()
+                    artistScores = userPrefs.getArtistScores(),
+                    shownCategoryIds = userPrefs.getShownCategoryTrackIds(category)
                 )
+                userPrefs.recordShownCategoryTrackIds(category, tracks.map { it.id })
                 _state.value = _state.value.copy(isLoadingCategory = false, categoryTracks = tracks)
             } catch (e: Exception) {
                 _state.value = _state.value.copy(isLoadingCategory = false, message = "Could not load $category tracks.")
@@ -232,15 +233,15 @@ class OnlineMusicViewModel @JvmOverloads constructor(
     fun openQueue() { _state.value = _state.value.copy(destination = OnlineDestination.Queue, message = null) }
     fun openHome() { _state.value = _state.value.copy(destination = OnlineDestination.Home, selectedCollection = null, message = null) }
 
-    private fun inferMoodLabel(moodTag: String, title: String, album: String): String {
+    private fun inferMoodLabel(moodTag: String, title: String, artist: String, album: String): String {
+        val cluster = RecommendationEngine.detectGenreCluster(title, artist, album, moodTag)
+        if (cluster != null) return cluster.displayLabel
         if (moodTag.isNotBlank()) return moodTag
-        val text = "$title $album".lowercase()
+        val text = "$title $artist $album".lowercase()
         return when {
             text.contains("sad") || text.contains("dard") || text.contains("broken") || text.contains("tanhai") || text.contains("bewafa") -> "Sad & Soul"
-            text.contains("sufi") || text.contains("qawwali") || text.contains("khwaja") || text.contains("afreen") || text.contains("tajdar") -> "Sufi & Qawwali"
             text.contains("party") || text.contains("dance") || text.contains("remix") || text.contains("club") -> "Party & Dance"
             text.contains("lofi") || text.contains("chill") || text.contains("acoustic") || text.contains("unplugged") -> "Lo-Fi & Chill"
-            text.contains("love") || text.contains("romantic") || text.contains("ishq") || text.contains("dil") -> "Romantic"
             text.contains("rock") || text.contains("workout") || text.contains("energy") -> "High Energy"
             else -> "Pop & Trending"
         }
@@ -265,7 +266,7 @@ class OnlineMusicViewModel @JvmOverloads constructor(
         val moodCounts = mutableMapOf<String, Int>()
         val timeline = mutableListOf<String>()
         events.forEach { ev ->
-            val mood = inferMoodLabel(ev.moodTag, ev.title, ev.album)
+            val mood = inferMoodLabel(ev.moodTag, ev.title, ev.artist, ev.album)
             moodCounts[mood] = (moodCounts[mood] ?: 0) + 1
             if (timeline.size < 10) timeline.add(mood)
         }
@@ -306,7 +307,11 @@ class OnlineMusicViewModel @JvmOverloads constructor(
                     chartInsights = buildChartInsights(isLoadingCharts = true),
                     message = null
                 )
-                val chartCol = repository.collection("explore-charts")
+                val chartCol = repository.collection(
+                    id = "explore-charts",
+                    languages = _state.value.preferredLanguages,
+                    artists = _state.value.preferredArtists
+                )
                 _state.value = _state.value.copy(
                     chartInsights = buildChartInsights(
                         existingChartTracks = chartCol?.tracks.orEmpty(),
@@ -322,13 +327,24 @@ class OnlineMusicViewModel @JvmOverloads constructor(
             }
             else -> {
                 _state.value = _state.value.copy(message = "Loading collection...")
-                val collection = repository.collection(id)
+                val collection = repository.collection(
+                    id = id,
+                    languages = _state.value.preferredLanguages,
+                    artists = _state.value.preferredArtists
+                )
                 _state.value = if (collection == null) {
                     _state.value.copy(message = "That collection is no longer available.")
                 } else {
                     _state.value.copy(destination = OnlineDestination.Collection(id), selectedCollection = collection, message = null)
                 }
             }
+        }
+    }
+
+    fun refreshSelectedCollection() {
+        val currentDest = _state.value.destination
+        if (currentDest is OnlineDestination.Collection) {
+            openCollection(currentDest.id)
         }
     }
 
@@ -454,6 +470,11 @@ class OnlineMusicViewModel @JvmOverloads constructor(
             isInitialStart = false
         )
         _state.value = _state.value.copy(chartInsights = buildChartInsights())
+        playsSinceHomeRefresh++
+        if (playsSinceHomeRefresh >= 2 && _state.value.destination == OnlineDestination.Home) {
+            playsSinceHomeRefresh = 0
+            loadHome(silent = true)
+        }
     }
 
     fun play(track: OnlineTrack, queue: List<OnlineTrack>, source: String = "home") {
@@ -496,27 +517,34 @@ class OnlineMusicViewModel @JvmOverloads constructor(
         setupOnlinePlayerCallbacks()
         playJob = viewModelScope.launch {
             try {
-                // If single song or empty queue, generate full self-learning radio queue
-                val fullQueue = if (queue.size <= 1) {
-                    val generated = repository.getRadioQueue(
-                        seedTrack = track,
-                        languages = _state.value.preferredLanguages,
-                        preferredArtists = _state.value.preferredArtists,
-                        playEvents = userPrefs.getPlayEvents(),
-                        artistScores = userPrefs.getArtistScores()
-                    )
-                    if (generated.isNotEmpty()) generated else listOf(track)
-                } else {
-                    queue
+                // Start resolving stream URL IMMEDIATELY in parallel with radio queue generation (zero playback delay!)
+                val streamDeferred = async(Dispatchers.IO) {
+                    repository.resolveStreamUrl(track.id)
                 }
+                val radioDeferred = if (queue.size <= 1) {
+                    async<List<OnlineTrack>>(Dispatchers.IO) {
+                        runCatching {
+                            repository.getRadioQueue(
+                                seedTrack = track,
+                                languages = _state.value.preferredLanguages,
+                                preferredArtists = _state.value.preferredArtists,
+                                playEvents = userPrefs.getPlayEvents(),
+                                artistScores = userPrefs.getArtistScores()
+                            )
+                        }.getOrDefault(emptyList())
+                    }
+                } else null
 
-                _state.value = _state.value.copy(queue = fullQueue)
-
-                Log.d("MusiqaDebug", "Resolving stream url for ${track.id} (${track.title})...")
-                val streamUrl = repository.resolveStreamUrl(track.id)
-                Log.d("MusiqaDebug", "Stream url resolved: $streamUrl")
+                val streamUrl = streamDeferred.await()
                 if (streamUrl != null) {
-                    _state.value = _state.value.copy(message = null)
+                    val generatedQueue = radioDeferred?.await().orEmpty()
+                    val fullQueue = if (queue.size <= 1) {
+                        if (generatedQueue.isNotEmpty()) generatedQueue else listOf(track)
+                    } else {
+                        queue
+                    }
+                    _state.value = _state.value.copy(queue = fullQueue, message = null)
+                    Log.d("MusiqaDebug", "Stream url resolved: $streamUrl")
                     val songQueue = fullQueue.map { item ->
                         if (item.id == track.id) {
                             track.toSong(streamUrl)
@@ -544,6 +572,9 @@ class OnlineMusicViewModel @JvmOverloads constructor(
                     // Pre-fetch stream URLs for the next tracks to eliminate skip delay
                     prefetchNextTracks(startIndex, fullQueue)
 
+                    // Auto-extend queue infinitely when nearing the end
+                    replenishQueueIfNeeded(startIndex, fullQueue, track)
+
                     // Persist online track & queue for app restarts and refreshes
                     try {
                         val queueJsonArray = org.json.JSONArray()
@@ -569,14 +600,6 @@ class OnlineMusicViewModel @JvmOverloads constructor(
                     } catch (e: Exception) {
                         Log.w("OnlineMusicViewModel", "Failed to persist online queue: ${e.message}")
                     }
-
-                    // Dynamically refresh hero card based on new listening history
-                    val updatedHero = repository.getHeroRadio(
-                        recentRecords = userPrefs.getRecentListeningRecords(),
-                        preferredArtists = _state.value.preferredArtists,
-                        candidateShelves = _state.value.shelves
-                    )
-                    _state.value = _state.value.copy(heroRadio = updatedHero)
                 } else {
                     Log.w("MusiqaDebug", "Failed to resolve stream url for ${track.id}")
                     _state.value = _state.value.copy(
@@ -652,13 +675,60 @@ class OnlineMusicViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun replenishQueueIfNeeded(currentIndex: Int, currentQueue: List<OnlineTrack>, seedTrack: OnlineTrack) {
+        if (currentQueue.isEmpty() || currentIndex < currentQueue.size - 3) return
+        if (replenishJob?.isActive == true) return
+        replenishJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val existingIds = currentQueue.map { it.id }.toSet()
+                val more = repository.getRadioQueue(
+                    seedTrack = seedTrack,
+                    languages = _state.value.preferredLanguages,
+                    preferredArtists = _state.value.preferredArtists,
+                    playEvents = userPrefs.getPlayEvents(),
+                    artistScores = userPrefs.getArtistScores(),
+                    excludeIds = existingIds
+                ).filter { it.id !in existingIds }
+
+                if (more.isNotEmpty()) {
+                    val updatedQueue = (_state.value.queue + more).distinctBy { it.id }
+                    _state.value = _state.value.copy(queue = updatedQueue)
+                    val newSongs = more.map { item ->
+                        Song(
+                            id = (item.id.hashCode().toLong() and 0x7FFFFFFF),
+                            title = item.title,
+                            artist = item.artist,
+                            album = item.album,
+                            albumId = -1L,
+                            duration = parseDurationToMs(item.durationLabel),
+                            uri = Uri.parse("online://${item.id}"),
+                            path = "online://${item.id}",
+                            size = 0L,
+                            dateAdded = System.currentTimeMillis(),
+                            bitrate = "256 kbps",
+                            remoteArtworkUrl = item.artworkUrl
+                        )
+                    }
+                    PlayerController.appendToOnlineQueue(newSongs)
+                }
+            } catch (e: Exception) {
+                Log.w("OnlineMusicViewModel", "Queue replenishment failed: ${e.message}")
+            }
+        }
+    }
+
     fun playNextOnline() {
         val q = _state.value.queue
         if (q.isEmpty()) return
         val current = _state.value.nowPlaying
         val currIdx = q.indexOfFirst { it.id == current?.id }
-        val nextIdx = if (currIdx != -1 && currIdx < q.size - 1) currIdx + 1 else 0
-        play(q[nextIdx], q)
+        if (currIdx == -1 || currIdx >= q.size - 1) {
+            // Reached end of queue: fetch fresh radio tracks seeded from current track instead of looping!
+            val seed = current ?: q.last()
+            play(seed, emptyList(), source = "radio")
+        } else {
+            play(q[currIdx + 1], q, source = currentPlaySource)
+        }
     }
 
     fun playPreviousOnline() {

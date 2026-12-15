@@ -105,10 +105,14 @@ class OnlineAndSearchUiTest {
             }
         }
 
-        // Open Search
+        // Open Search (first verify top Hero KPI card is removed like YouTube Music)
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithContentDescription("Search online music").fetchSemanticsNodes().isNotEmpty()
         }
+        assertTrue(
+            "Top Hero KPI card should be removed from Online Home",
+            composeRule.onAllNodesWithContentDescription("Play featured selection").fetchSemanticsNodes().isEmpty()
+        )
         composeRule.onAllNodesWithContentDescription("Search online music").onFirst().performClick()
 
         composeRule.waitUntil(timeoutMillis = 3_000) {

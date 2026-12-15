@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PictureInPicture
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,7 +28,9 @@ import com.musiqa.player.audio.PlayerController
 import com.musiqa.player.lyrics.FloatingLyricService
 import com.musiqa.player.lyrics.LrcParser
 import com.musiqa.player.lyrics.LyricLine
+import com.musiqa.player.lyrics.MultiLevelLyricsFetcher
 import com.musiqa.player.ui.theme.CrimsonPrimary
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -41,25 +44,44 @@ fun LyricsScreen(
     val liveDuration by PlayerController.duration.collectAsState()
 
     var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
+    var isLoadingLyrics by remember { mutableStateOf(false) }
+    var showEditQueryDialog by remember { mutableStateOf(false) }
+    var customTitle by remember(currentSong?.id) { mutableStateOf(currentSong?.title ?: "") }
+    var customArtist by remember(currentSong?.id) { mutableStateOf(currentSong?.artist ?: "") }
+    val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    LaunchedEffect(currentSong, liveDuration) {
+    fun triggerLyricsFetch(title: String, artist: String) {
+        val song = currentSong ?: return
+        coroutineScope.launch {
+            isLoadingLyrics = true
+            val durationSec = if (liveDuration > 0) liveDuration / 1000 else song.duration / 1000
+            val videoId = if (song.uri.toString().startsWith("online://")) {
+                song.uri.toString().removePrefix("online://")
+            } else if (song.path.startsWith("online://")) {
+                song.path.removePrefix("online://")
+            } else null
+
+            lyrics = MultiLevelLyricsFetcher.fetchLyrics(
+                songPath = song.path,
+                trackTitle = title,
+                artistName = artist,
+                durationSec = durationSec,
+                videoId = videoId
+            )
+            isLoadingLyrics = false
+        }
+    }
+
+    LaunchedEffect(currentSong?.id, liveDuration) {
         val song = currentSong
-        lyrics = if (song != null) {
-            val localLrc = LrcParser.findLrcForSong(song.path)
-            if (localLrc != null && localLrc.isNotEmpty()) {
-                localLrc
-            } else {
-                val durationSec = if (liveDuration > 0) liveDuration / 1000 else song.duration / 1000
-                val onlineLrc = com.musiqa.player.online.YouTubeMusicEngine.fetchSyncedLyrics(song.title, song.artist, durationSec)
-                if (!onlineLrc.isNullOrBlank()) {
-                    LrcParser.parse(onlineLrc)
-                } else {
-                    emptyList()
-                }
-            }
+        if (song != null) {
+            customTitle = song.title
+            customArtist = song.artist
+            triggerLyricsFetch(song.title, song.artist)
         } else {
-            emptyList()
+            lyrics = emptyList()
+            isLoadingLyrics = false
         }
     }
 
@@ -89,6 +111,13 @@ fun LyricsScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showEditQueryDialog = true }) {
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = "Search custom lyrics",
+                            tint = Color.White
+                        )
+                    }
                     // Floating desktop lyric toggle
                     IconButton(onClick = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
@@ -115,7 +144,7 @@ fun LyricsScreen(
         containerColor = MaterialTheme.colorScheme.background,
         modifier = modifier.fillMaxSize()
     ) { padding ->
-        if (lyrics.isEmpty()) {
+        if (isLoadingLyrics) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -123,18 +152,39 @@ fun LyricsScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = CrimsonPrimary)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text("Searching lyrics across multiple sources...", color = Color.Gray, fontSize = 13.sp)
+                }
+            }
+        } else if (lyrics.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "No synced lyrics available",
+                        text = "No lyrics found",
                         style = MaterialTheme.typography.titleMedium,
-                        color = Color.Gray
+                        color = Color.White
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Place a .lrc file with the same name in the song's folder",
+                        text = "Try editing the song title or artist name if this track has extra labels.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.DarkGray,
+                        color = Color.Gray,
                         textAlign = TextAlign.Center
                     )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = { showEditQueryDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonPrimary)
+                    ) {
+                        Text("Edit Title & Retry", color = Color.White)
+                    }
                 }
             }
         } else {
@@ -171,5 +221,44 @@ fun LyricsScreen(
                 }
             }
         }
+    }
+
+    if (showEditQueryDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditQueryDialog = false },
+            title = { Text("Search Lyrics") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = customTitle,
+                        onValueChange = { customTitle = it },
+                        label = { Text("Song Title") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = customArtist,
+                        onValueChange = { customArtist = it },
+                        label = { Text("Artist Name") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showEditQueryDialog = false
+                        triggerLyricsFetch(customTitle, customArtist)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonPrimary)
+                ) {
+                    Text("Search", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditQueryDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Tune
@@ -175,7 +176,8 @@ fun OnlineScreen(
                 collection = state.selectedCollection,
                 modifier = Modifier.padding(padding),
                 onBack = viewModel::back,
-                onPlay = viewModel::play
+                onRefresh = viewModel::refreshSelectedCollection,
+                onPlay = { track, list -> viewModel.play(track, list, source = "collection") }
             )
             OnlineDestination.Queue -> OnlineQueue(
                 state = state,
@@ -238,14 +240,6 @@ private fun OnlineHome(
                     onSearch = onSearch,
                     onTune = onTune
                 )
-            }
-
-            if (!isCategoryFiltered) {
-                if (state.heroRadio != null) {
-                    item { OnlineHero(heroRadio = state.heroRadio, shelves = state.shelves, onPlay = onPlay) }
-                } else if (state.isLoading) {
-                    item { HeroSkeleton() }
-                }
             }
 
         // Category Pills Row
@@ -353,7 +347,7 @@ private fun OnlineHome(
                 }
             } else {
                 itemsIndexed(state.categoryTracks, key = { _, track -> track.id }) { index, track ->
-                    TrackRow(track = track, number = index + 1, onClick = { onPlay(track, state.categoryTracks) })
+                    TrackRow(track = track, number = index + 1, onClick = { onPlay(track, emptyList()) })
                 }
             }
         }
@@ -510,7 +504,7 @@ private fun SpeedDialShelf(
                             SpeedDialCard(
                                 track = track,
                                 modifier = Modifier.weight(1f),
-                                onClick = { onPlay(track, shelf.tracks) }
+                                onClick = { onPlay(track, emptyList()) }
                             )
                         }
                         if (row.size < 3) {
@@ -632,7 +626,7 @@ private fun TrackListShelf(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onPlay(track, shelf.tracks) }
+                            .clickable { onPlay(track, emptyList()) }
                             .padding(horizontal = 16.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -1300,6 +1294,7 @@ private fun OnlineCollectionDetail(
     collection: OnlineCollection?,
     modifier: Modifier,
     onBack: () -> Unit,
+    onRefresh: () -> Unit = {},
     onPlay: (OnlineTrack, List<OnlineTrack>) -> Unit
 ) {
     BackHandler(enabled = true) {
@@ -1337,6 +1332,11 @@ private fun OnlineCollectionDetail(
                             Icon(Icons.Default.Shuffle, null, tint = CrimsonPrimary)
                             Spacer(Modifier.width(4.dp))
                             Text("Shuffle", color = Color.White)
+                        }
+                        TextButton(onClick = onRefresh) {
+                            Icon(Icons.Default.Refresh, null, tint = CrimsonPrimary)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Refresh", color = Color.White)
                         }
                     }
                 }
